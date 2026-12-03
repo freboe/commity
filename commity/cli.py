@@ -3,10 +3,14 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
+from dataclasses import dataclass
+from enum import Enum, auto
 from importlib import metadata
 from pathlib import Path
 
+from pydantic import ValidationError
 from rich import print
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -23,6 +27,7 @@ from commity.config import LLMConfig, get_llm_config
 from commity.core import (
     DEFAULT_MAX_SUBJECT_CHARS,
     ChangeGroup,
+    GitOperationError,
     detect_change_groups,
     generate_prompt,
     get_git_diff,
@@ -31,11 +36,30 @@ from commity.core import (
 from commity.llm import BaseLLMClient, LLMGenerationError, SensitiveDataError, llm_client_factory
 from commity.prompt_budget import prepare_diff
 from commity.repository_tools import ReadOnlyRepositoryTools
-from commity.utils.prompt_organizer import summary_and_tokens_checker
+from commity.sensitive_data import redact_sensitive_text
 from commity.utils.spinner import spinner
 from commity.utils.token_counter import count_tokens
 
 MAX_SUBJECT_REWRITE_ATTEMPTS = 2
+
+
+@dataclass(frozen=True)
+class GitSnapshot:
+    """Repository identity and staged tree used as the generation evidence."""
+
+    root: str
+    head: str | None
+    head_ref: str | None
+    index_tree: str
+
+
+class WorkflowStatus(Enum):
+    """Final state of the CLI generation and commit workflow."""
+
+    COMPLETED = auto()
+    CANCELLED = auto()
+    FAILED = auto()
+    REGENERATE = auto()
 
 
 def _is_context_overflow(error: LLMGenerationError) -> bool:
@@ -104,11 +128,313 @@ def _build_commit_command(commit_msg: str) -> list[str]:
     return command
 
 
-def _run_commit(commit_msg: str) -> bool:
+def _is_git_repository() -> bool:
+    """Return whether the current directory belongs to a Git worktree."""
     try:
         subprocess.run(
-            _build_commit_command(commit_msg), check=True, capture_output=True, text=True
+            ["git", "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
         )
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def _git_text(args: list[str], env: dict[str, str] | None = None) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+        env=env,
+    )
+    return result.stdout.strip()
+
+
+def _get_staged_tree() -> str:
+    """Return the tree object representing the current Git index."""
+    return _git_text(["write-tree"])
+
+
+def _get_git_snapshot() -> GitSnapshot:
+    """Capture repository root, HEAD identity, branch reference, and index tree."""
+    root = _git_text(["rev-parse", "--show-toplevel"])
+    operation_markers = (
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    )
+    marker_paths = _git_text(
+        [
+            "rev-parse",
+            *(part for marker in operation_markers for part in ("--git-path", marker)),
+        ]
+    ).splitlines()
+    for marker, marker_path in zip(operation_markers, marker_paths, strict=True):
+        if Path(marker_path).exists():
+            raise GitOperationError(
+                f"Commity will not create a commit while Git operation state '{marker}' "
+                "is active. Complete or abort that operation first."
+            )
+
+    head_ref_result = subprocess.run(
+        ["git", "symbolic-ref", "-q", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    head_ref = head_ref_result.stdout.strip() if head_ref_result.returncode == 0 else None
+
+    head_result = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if head_result.returncode == 0:
+        head = head_result.stdout.strip()
+    elif head_ref is not None:
+        ref_exists = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", head_ref],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if ref_exists.returncode != 1:
+            raise GitOperationError(
+                "Unable to determine the current HEAD: " + head_result.stderr.strip()
+            )
+        head = None
+    else:
+        raise GitOperationError(
+            "Unable to determine the current HEAD: " + head_result.stderr.strip()
+        )
+
+    return GitSnapshot(
+        root=str(Path(root).resolve()),
+        head=head,
+        head_ref=head_ref,
+        index_tree=_get_staged_tree(),
+    )
+
+
+def _verify_repository_snapshot(expected: GitSnapshot) -> bool:
+    """Reject repository, branch, HEAD, or index changes since generation began."""
+    from rich.markup import escape
+
+    try:
+        current = _get_git_snapshot()
+    except (OSError, subprocess.CalledProcessError, GitOperationError) as error:
+        print(
+            Panel(
+                "Unable to verify the repository before committing: " + escape(str(error)),
+                title="Git repository verification failed",
+                border_style="red",
+            )
+        )
+        return False
+
+    if current != expected:
+        changes = []
+        if current.root != expected.root:
+            changes.append("repository root changed")
+        if current.head_ref != expected.head_ref:
+            changes.append("current branch or HEAD reference changed")
+        if current.head != expected.head:
+            changes.append("HEAD commit changed")
+        if current.index_tree != expected.index_tree:
+            changes.append("staged changes changed")
+        print(
+            Panel(
+                "Repository state changed since the commit message was generated: "
+                + ", ".join(changes)
+                + ". The commit was aborted; run Commity again.",
+                title="Repository changed",
+                border_style="yellow",
+            )
+        )
+        return False
+    return True
+
+
+def _verify_staged_tree(expected_staged_tree: str) -> bool:
+    """Backward-compatible index-only verification for direct workflow callers."""
+    from rich.markup import escape
+
+    try:
+        current_staged_tree = _get_staged_tree()
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(
+            Panel(
+                "Unable to verify the staged changes before committing: " + escape(str(error)),
+                title="Git index verification failed",
+                border_style="red",
+            )
+        )
+        return False
+
+    if current_staged_tree != expected_staged_tree:
+        print(
+            Panel(
+                "Staged changes have changed since the commit message was generated. "
+                "The commit was aborted. Run commity again to regenerate the message.",
+                title="Staged changes changed",
+                border_style="yellow",
+            )
+        )
+        return False
+    return True
+
+
+def _run_commit(commit_msg: str, expected_snapshot: GitSnapshot | None = None) -> bool:
+    """Commit only the staged tree that was used to generate the message.
+
+    When a snapshot is supplied, Git hooks operate on a temporary index. If a hook
+    changes that index, the resulting commit is rolled back without replacing the
+    user's real index; hook-created working-tree files are left untouched.
+    """
+    try:
+        if expected_snapshot is None:
+            subprocess.run(
+                _build_commit_command(commit_msg),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        else:
+            if not _verify_repository_snapshot(expected_snapshot):
+                return False
+
+            with tempfile.TemporaryDirectory(prefix="commity-index-") as temporary_directory:
+                temporary_index = str(Path(temporary_directory) / "index")
+                hook_env = os.environ.copy()
+                hook_env["GIT_INDEX_FILE"] = temporary_index
+
+                subprocess.run(
+                    ["git", "read-tree", expected_snapshot.index_tree],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=hook_env,
+                )
+                prepared_tree = _git_text(["write-tree"], env=hook_env)
+                if prepared_tree != expected_snapshot.index_tree:
+                    raise GitOperationError(
+                        "Temporary Git index does not match the staged snapshot"
+                    )
+
+                subprocess.run(
+                    _build_commit_command(commit_msg),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=hook_env,
+                )
+
+                created_head = _git_text(["rev-parse", "--verify", "HEAD^{commit}"])
+                created_tree = _git_text(["rev-parse", "--verify", f"{created_head}^{{tree}}"])
+                created_parents = tuple(
+                    _git_text(["show", "-s", "--format=%P", created_head]).split()
+                )
+                expected_parents = (expected_snapshot.head,) if expected_snapshot.head else ()
+
+                created_message = _git_text(["show", "-s", "--format=%B", created_head])
+                expected_message = "\n\n".join(_split_commit_message(commit_msg)).strip()
+                current_root = str(Path(_git_text(["rev-parse", "--show-toplevel"])).resolve())
+                current_ref_result = subprocess.run(
+                    ["git", "symbolic-ref", "-q", "HEAD"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                current_head_ref = (
+                    current_ref_result.stdout.strip()
+                    if current_ref_result.returncode == 0
+                    else None
+                )
+
+                mismatches = []
+                if created_tree != expected_snapshot.index_tree:
+                    mismatches.append("commit tree changed")
+                if created_parents != expected_parents:
+                    mismatches.append("commit parent changed")
+                if created_message != expected_message:
+                    mismatches.append("commit message was changed by a Git hook")
+                if current_root != expected_snapshot.root:
+                    mismatches.append("repository root changed")
+                if current_head_ref != expected_snapshot.head_ref:
+                    mismatches.append("branch reference changed")
+
+                if mismatches:
+                    rollback_message = (
+                        "Commit snapshot verification failed: " + ", ".join(mismatches) + "."
+                    )
+                    if (
+                        created_parents == expected_parents
+                        and current_root == expected_snapshot.root
+                        and current_head_ref == expected_snapshot.head_ref
+                    ):
+                        target_ref = expected_snapshot.head_ref or "HEAD"
+                        update = (
+                            [target_ref, expected_snapshot.head, created_head]
+                            if expected_snapshot.head
+                            else ["-d", target_ref, created_head]
+                        )
+                        rollback = subprocess.run(
+                            ["git", "update-ref", "--no-deref", *update],
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                        )
+                        if rollback.returncode == 0:
+                            rollback_message += (
+                                " The hook-modified commit was rolled back; the original index "
+                                "was preserved. Review hook changes and stage them explicitly."
+                            )
+                        else:
+                            rollback_message += (
+                                " The Git ref could not be restored. Inspect Git history manually."
+                            )
+                    else:
+                        rollback_message += (
+                            " Repository state changed during the hook/commit sequence, so "
+                            "Commity did not attempt an unsafe automatic rollback. Inspect "
+                            "Git history manually."
+                        )
+                    print(
+                        Panel(
+                            rollback_message,
+                            title="Commit snapshot verification failed",
+                            border_style="red",
+                        )
+                    )
+                    return False
+
+                try:
+                    actual_index_tree = _get_staged_tree()
+                except (OSError, subprocess.CalledProcessError):
+                    actual_index_tree = None
+                if actual_index_tree != expected_snapshot.index_tree:
+                    print(
+                        Panel(
+                            "The commit matches the generated snapshot, but a Git hook changed "
+                            "the real index. Those additional staged changes were not included "
+                            "in this commit; inspect them before the next commit.",
+                            title="Post-commit index changed",
+                            border_style="yellow",
+                        )
+                    )
+
         print(
             Panel(
                 "[bold green]✅ Committed successfully.[/bold green]",
@@ -117,8 +443,13 @@ def _run_commit(commit_msg: str) -> bool:
             )
         )
         return True
-    except subprocess.CalledProcessError as e:
-        error_message = f"Failed to commit: {e.stderr.strip()}"
+    except (OSError, subprocess.CalledProcessError, GitOperationError) as error:
+        details = getattr(error, "stderr", None)
+        error_details = (
+            details.strip() if isinstance(details, str) and details.strip() else str(error)
+        )
+        error_details = redact_sensitive_text(error_details)
+        error_message = f"Failed to commit: {error_details}"
         print(Panel(f"[bold red]❌ {error_message}[/bold red]", title="Error", border_style="red"))
         return False
 
@@ -134,8 +465,17 @@ def _run_push() -> bool:
             )
         )
         return True
-    except subprocess.CalledProcessError as e:
-        error_message = f"Failed to push: {e.stderr.strip()}"
+    except (OSError, subprocess.CalledProcessError) as error:
+        error_details = (
+            (error.stderr or error.stdout or str(error)).strip()
+            if isinstance(error, subprocess.CalledProcessError)
+            else str(error)
+        )
+        error_details = redact_sensitive_text(error_details)
+        error_message = (
+            "Local commit succeeded, but push failed: "
+            f"{error_details}. The commit remains local; retry with git push."
+        )
         print(Panel(f"[bold red]❌ {error_message}[/bold red]", title="Error", border_style="red"))
         return False
 
@@ -178,6 +518,17 @@ def _show_tool_use(tool_name: str) -> None:
     print(f"[cyan]🔍 Model is using repository tool:[/cyan] [bold]{tool_name}[/bold]")
 
 
+def _positive_int(value: str) -> int:
+    """Parse a strictly positive integer for bounded CLI settings."""
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
 def _create_argument_parser() -> argparse.ArgumentParser:
     try:
         version = metadata.version("commity")
@@ -207,7 +558,7 @@ def _create_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max_subject_chars",
-        type=int,
+        type=_positive_int,
         default=DEFAULT_MAX_SUBJECT_CHARS,
         help="Max characters for the generated commit message (subject)",
     )
@@ -215,7 +566,17 @@ def _create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_attempts", type=int, help="Maximum LLM request attempts")
     parser.add_argument("--proxy", type=str, help="Proxy URL")
     parser.add_argument("--emoji", action="store_true", help="Include emojis")
-    parser.add_argument("--type", type=str, default="conventional", help="Commit style type")
+    parser.add_argument(
+        "--type",
+        choices=["conventional"],
+        default="conventional",
+        help="Commit message format (currently Conventional Commits only)",
+    )
+    parser.add_argument(
+        "--ollama-num-ctx",
+        type=_positive_int,
+        help="Optional Ollama runtime context length (num_ctx)",
+    )
     parser.add_argument(
         "-y",
         "--yes",
@@ -262,9 +623,13 @@ def _show_config(config: LLMConfig) -> None:
     config_dict = {key: value for key, value in config.__dict__.items() if value is not None}
     if config_dict.get("api_key"):
         config_dict["api_key"] = "***"
+    safe_config = redact_sensitive_text(
+        str(config_dict),
+        [config.api_key, config.proxy],
+    )
     print(
         Panel(
-            str(config_dict),
+            safe_config,
             title="[bold blue]✅ Current Configuration[/bold blue]",
             border_style="blue",
         )
@@ -301,6 +666,8 @@ def _compress_diff(
     repository_context: str,
     change_groups: list[ChangeGroup],
     repository_tools: ReadOnlyRepositoryTools | None = None,
+    guidance: str = "",
+    max_diff_tokens: int | None = None,
 ) -> str:
     base_prompt = generate_prompt(
         "",
@@ -309,6 +676,7 @@ def _compress_diff(
         type_=args.type,
         max_subject_chars=args.max_subject_chars,
         repository_context=repository_context,
+        guidance=guidance,
     )
     prepared = prepare_diff(
         original_diff,
@@ -316,6 +684,7 @@ def _compress_diff(
         config,
         repository_context=repository_context,
         tool_definitions=repository_tools.definitions if repository_tools is not None else None,
+        max_diff_tokens=max_diff_tokens,
     )
     if config.debug:
         diagnostics = {
@@ -342,20 +711,32 @@ def _handle_commit_actions(
     confirm: str,
     max_subject_chars: int,
     auto_push: bool = False,
-) -> str | None:
+    expected_staged_tree: str | None = None,
+    expected_snapshot: GitSnapshot | None = None,
+) -> tuple[WorkflowStatus, str | None]:
     """Commit the message or return guidance when regeneration is requested."""
     _show_commit_message(commit_msg)
+    failed_commit = False
+
     while True:
         action = "c"
         if confirm == "y":
-            action = Prompt.ask(
-                "Choose an action: commit, edit, regenerate, or cancel",
-                choices=["c", "e", "r", "n"],
-                default="n",
-            )
+            try:
+                action = Prompt.ask(
+                    "Choose an action: commit, edit, regenerate, or cancel",
+                    choices=["c", "e", "r", "n"],
+                    default="n",
+                )
+            except EOFError:
+                if failed_commit:
+                    return WorkflowStatus.FAILED, None
+                raise
 
         if action == "r":
-            return Prompt.ask("Optional guidance for regeneration", default="", show_default=False)
+            guidance = Prompt.ask(
+                "Optional guidance for regeneration", default="", show_default=False
+            )
+            return WorkflowStatus.REGENERATE, guidance
         if action == "e":
             edited = _edit_commit_message(commit_msg)
             try:
@@ -374,19 +755,31 @@ def _handle_commit_actions(
                     border_style="yellow",
                 )
             )
-            return None
+            status = WorkflowStatus.FAILED if failed_commit else WorkflowStatus.CANCELLED
+            return status, None
         if action == "c":
-            if not _run_commit(commit_msg):
+            if expected_snapshot is not None:
+                if not _verify_repository_snapshot(expected_snapshot):
+                    return WorkflowStatus.FAILED, None
+                committed = _run_commit(commit_msg, expected_snapshot=expected_snapshot)
+            else:
+                if expected_staged_tree is not None and not _verify_staged_tree(
+                    expected_staged_tree
+                ):
+                    return WorkflowStatus.FAILED, None
+                committed = _run_commit(commit_msg)
+            if not committed:
+                failed_commit = True
                 if confirm == "n":
-                    return None
+                    return WorkflowStatus.FAILED, None
                 continue
             if auto_push:
-                _run_push()
-                return None
+                status = WorkflowStatus.COMPLETED if _run_push() else WorkflowStatus.FAILED
+                return status, None
             push_input = Prompt.ask("Do you want to push changes?", choices=["y", "n"], default="n")
-            if push_input.lower() == "y":
-                _run_push()
-            return None
+            if push_input.lower() == "y" and not _run_push():
+                return WorkflowStatus.FAILED, None
+            return WorkflowStatus.COMPLETED, None
 
 
 def _run_generation_workflow(
@@ -398,13 +791,32 @@ def _run_generation_workflow(
     initial_diff: str,
     repository_context: str,
     auto_push: bool = False,
-) -> None:
+    expected_staged_tree: str | None = None,
+    change_groups: list[ChangeGroup] | None = None,
+    expected_snapshot: GitSnapshot | None = None,
+) -> WorkflowStatus:
     diff = initial_diff
     guidance = ""
     context_retry_used = False
     subject_rewrite_attempts = 0
+    rebudget_before_next_request = False
+    diff_token_cap: int | None = None
+    groups = change_groups or []
 
     while True:
+        if rebudget_before_next_request:
+            diff = _compress_diff(
+                args,
+                config,
+                original_diff,
+                repository_context,
+                groups,
+                repository_tools,
+                guidance=guidance,
+                max_diff_tokens=diff_token_cap,
+            )
+            rebudget_before_next_request = False
+
         prompt = generate_prompt(
             diff,
             language=args.language,
@@ -421,23 +833,20 @@ def _run_generation_workflow(
                 if _confirm_sensitive_data(error):
                     client.allow_sensitive_request_once()
                     continue
-                return
+                return WorkflowStatus.CANCELLED
             if context_retry_used or not _is_context_overflow(error):
                 raise
 
-            reduced_budget = max(count_tokens(diff, config.model, config.provider) // 2, 1)
-            diff = summary_and_tokens_checker(
-                original_diff,
-                max_output_tokens=reduced_budget,
-                model_name=config.model,
-                provider=config.provider,
-            )
+            diff_token_cap = max(count_tokens(diff, config.model, config.provider) // 2, 1)
             context_retry_used = True
-            guidance = "Keep the response concise because the model context is limited."
+            rebudget_before_next_request = True
+            guidance += (
+                "\n" if guidance else ""
+            ) + "Keep the response concise because the model context is limited."
             if config.debug:
                 print(
                     Panel(
-                        f"Context overflow detected; retrying with {reduced_budget} diff tokens.",
+                        f"Context overflow detected; retrying with at most {diff_token_cap} diff tokens.",
                         title="Debug diagnostics",
                         border_style="blue",
                     )
@@ -466,6 +875,7 @@ def _run_generation_workflow(
                     f"{MAX_SUBJECT_REWRITE_ATTEMPTS}).[/yellow]"
                 )
                 guidance = _subject_rewrite_guidance(error)
+                rebudget_before_next_request = True
                 continue
             if isinstance(error, SubjectLengthError):
                 _show_commit_message(error.commit_msg)
@@ -480,8 +890,9 @@ def _run_generation_workflow(
                     else str(error)
                 )
                 subject_rewrite_attempts = 0
+                rebudget_before_next_request = True
                 continue
-            return
+            return WorkflowStatus.CANCELLED
 
         action_kwargs = {
             "confirm": args.confirm,
@@ -489,10 +900,19 @@ def _run_generation_workflow(
         }
         if auto_push:
             action_kwargs["auto_push"] = True
-        regeneration_guidance = _handle_commit_actions(commit_msg, **action_kwargs)
-        if regeneration_guidance is None:
-            return
-        guidance = regeneration_guidance
+        if expected_staged_tree is not None:
+            action_kwargs["expected_staged_tree"] = expected_staged_tree
+        if expected_snapshot is not None:
+            action_kwargs["expected_snapshot"] = expected_snapshot
+        action_status, regeneration_guidance = _handle_commit_actions(
+            commit_msg,
+            **action_kwargs,
+        )
+        if action_status is WorkflowStatus.REGENERATE:
+            guidance = regeneration_guidance or ""
+            rebudget_before_next_request = True
+            continue
+        return action_status
 
 
 def _show_llm_error(error: LLMGenerationError) -> None:
@@ -513,40 +933,54 @@ def _show_llm_error(error: LLMGenerationError) -> None:
     )
 
 
-def main() -> None:
+def main() -> int:
     parser = _create_argument_parser()
     args = parser.parse_args()
     if args.yes:
         args.confirm = "n"
-    config = get_llm_config(args)
 
-    if args.show_config:
-        _show_config(config)
-        return
-
-    client = llm_client_factory(config)
-    original_diff = get_git_diff()
-    if not original_diff:
-        print(
-            Panel(
-                "[bold yellow]⚠️ No staged changes detected.[/bold yellow]",
-                title="[bold yellow]Warning[/bold yellow]",
-                border_style="yellow",
-            )
-        )
-        return
-
-    change_groups = detect_change_groups(original_diff)
-    if not _confirm_combined_changes(change_groups, args.confirm):
-        return
-
-    repository_context = get_repository_context()
-    repository_tools = (
-        ReadOnlyRepositoryTools(config.allowed_tools, on_tool_use=_show_tool_use)
-        if config.allow_tools
-        else None
-    )
     try:
+        if args.show_config:
+            _show_config(get_llm_config(args))
+            return 0
+
+        if not _is_git_repository():
+            print(
+                Panel(
+                    "Current directory is not inside a Git repository.",
+                    title="Git repository required",
+                    border_style="red",
+                )
+            )
+            return 2
+
+        snapshot = _get_git_snapshot()
+        original_diff = get_git_diff()
+        repository_context = get_repository_context() if original_diff else ""
+        if not _verify_repository_snapshot(snapshot):
+            return 1
+
+        if not original_diff:
+            print(
+                Panel(
+                    "[bold yellow]⚠️ No staged changes detected.[/bold yellow]",
+                    title="Warning",
+                    border_style="yellow",
+                )
+            )
+            return 0
+
+        config = get_llm_config(args)
+        change_groups = detect_change_groups(original_diff)
+        if not _confirm_combined_changes(change_groups, args.confirm):
+            return 0
+
+        repository_tools = (
+            ReadOnlyRepositoryTools(config.allowed_tools, on_tool_use=_show_tool_use)
+            if config.allow_tools
+            else None
+        )
+        client = llm_client_factory(config)
         diff = _compress_diff(
             args,
             config,
@@ -555,7 +989,7 @@ def main() -> None:
             change_groups,
             repository_tools,
         )
-        _run_generation_workflow(
+        status = _run_generation_workflow(
             args,
             config,
             client,
@@ -564,23 +998,63 @@ def main() -> None:
             diff,
             repository_context,
             auto_push=args.yes,
+            expected_snapshot=snapshot,
+            change_groups=change_groups,
         )
-    except (EOFError, KeyboardInterrupt):
+        return 1 if status is WorkflowStatus.FAILED else 0
+    except KeyboardInterrupt:
         print(
             Panel(
-                "[bold yellow]Operation cancelled by user.[/bold yellow]",
-                title="[bold yellow]Cancelled[/bold yellow]",
+                "[bold yellow]Operation interrupted by user.[/bold yellow]",
+                title="Cancelled",
                 border_style="yellow",
             )
         )
+        return 130
+    except EOFError:
+        print(
+            Panel(
+                "[bold yellow]Operation cancelled by user.[/bold yellow]",
+                title="Cancelled",
+                border_style="yellow",
+            )
+        )
+        return 0
     except LLMGenerationError as error:
         _show_llm_error(error)
+        return 1
+    except ValidationError as error:
+        issues = [
+            f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+            for item in error.errors(include_input=False)
+        ]
+        print(
+            Panel(
+                "Invalid configuration:\n" + "\n".join(issues),
+                title="Configuration error",
+                border_style="red",
+            )
+        )
+        return 2
+    except (GitOperationError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        message = redact_sensitive_text(
+            str(error),
+            [getattr(args, "api_key", None), getattr(args, "proxy", None)],
+        )
+        print(Panel(message, title="Configuration or Git error", border_style="red"))
+        return 1
     except Exception as error:
         from rich.markup import escape
 
-        error_message = escape(str(error))
+        error_message = escape(
+            redact_sensitive_text(
+                str(error),
+                [getattr(args, "api_key", None), getattr(args, "proxy", None)],
+            )
+        )
         print(Panel("❌ An error occurred: " + error_message, title="Error", border_style="red"))
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

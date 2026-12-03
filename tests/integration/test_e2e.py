@@ -64,20 +64,12 @@ class TestEndToEnd:
         client = llm_client_factory(config)
 
         # Step 8: Generate commit message with timeout handling
-        try:
-            commit_message = client.generate(prompt)
-        except Exception as e:
-            print(f"\n[Note]: E2E test timed out or failed: {type(e).__name__}")
-            pytest.skip(f"E2E test timed out or failed: {e}")
-
+        commit_message = client.generate(prompt)
         # Step 9: Verify commit message
         assert commit_message is not None
         assert isinstance(commit_message, str)
 
-        if not commit_message.strip():
-            print("\n[Note]: Model returned empty response")
-            pytest.skip("Model returned empty response")
-
+        assert commit_message.strip(), "Ollama returned an empty commit message"
         # Should look like a commit (relaxed check)
         print(f"\n{'=' * 60}")
         print("Generated Commit Message:")
@@ -157,19 +149,11 @@ class TestEndToEnd:
         prompt = generate_prompt(diff, language="en", emoji=False)
         client = llm_client_factory(config)
 
-        try:
-            commit_message = client.generate(prompt)
-        except Exception as e:
-            print(f"\n[Note]: Multi-file test timed out or failed: {type(e).__name__}")
-            pytest.skip(f"Test timed out or failed: {e}")
-
+        commit_message = client.generate(prompt)
         # Verify commit message mentions the changes
         assert commit_message is not None
 
-        if not commit_message.strip():
-            print("\n[Note]: Model returned empty response (skipping keyword check)")
-            pytest.skip("Model returned empty response")
-
+        assert commit_message.strip(), "Ollama returned an empty commit message"
         print(f"\n[Multi-file Commit]:\n{commit_message}")
 
     def test_workflow_with_file_modification(self, temp_git_repo: Path):
@@ -206,18 +190,10 @@ class TestEndToEnd:
         prompt = generate_prompt(diff)
         client = llm_client_factory(config)
 
-        try:
-            commit_message = client.generate(prompt)
-        except Exception as e:
-            print(f"\n[Note]: File modification test timed out or failed: {type(e).__name__}")
-            pytest.skip(f"Test timed out or failed: {e}")
-
+        commit_message = client.generate(prompt)
         assert commit_message is not None
 
-        if not commit_message.strip():
-            print("\n[Note]: Model returned empty response (skipping keyword check)")
-            pytest.skip("Model returned empty response")
-
+        assert commit_message.strip(), "Ollama returned an empty commit message"
         print(f"\n[Modification Commit]:\n{commit_message}")
 
 

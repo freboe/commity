@@ -92,3 +92,33 @@ def test_preserves_body_when_structured_subject_fits():
     assert len(result.splitlines()[0]) <= 60
     assert result.startswith("refactor(prompt): 🔨 improve message accuracy")
     assert "Preserve the detailed explanation in the body." in result
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (
+            '{"type":"feat","scope":"api","subject":"add endpoint","breaking":"false"}',
+            "breaking must be a boolean",
+        ),
+        (
+            '{"type":7,"subject":"add endpoint"}',
+            "type must be a string",
+        ),
+        (
+            '{"type":"feat","subject":123}',
+            "subject must be a string",
+        ),
+        (
+            '{"type":"feat","subject":"add endpoint","body":["ok",7]}',
+            "body must be an array of strings",
+        ),
+        (
+            '{"type":"feat","subject":"add endpoint","unknown":"field"}',
+            "unsupported JSON fields",
+        ),
+    ],
+)
+def test_rejects_invalid_json_field_types_and_unknown_fields(raw, message):
+    with pytest.raises(CommitMessageError, match=message):
+        parse_generated_commit(raw, max_subject_chars=60, emoji=False)

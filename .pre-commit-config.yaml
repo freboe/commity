@@ -41,11 +41,10 @@ repos:
         types: [python]
         pass_filenames: false
         stages: [pre-push]
-
-  # Temporarily disabled due to network issues
-  # - repo: https://github.com/pre-commit/mirrors-mypy
-  #   rev: v1.8.0
-  #   hooks:
-  #     - id: mypy
-  #       additional_dependencies: [types-requests]
-  #       args: [--ignore-missing-imports, --explicit-package-bases]
+      - id: mypy
+        name: mypy (application package)
+        entry: uv run mypy commity
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-push]

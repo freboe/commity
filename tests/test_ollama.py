@@ -47,3 +47,21 @@ class TestOllamaClient:
 
         result = client.generate("test prompt")
         assert result is None
+
+
+def test_ollama_num_ctx_is_sent_only_when_explicitly_configured():
+    config = LLMConfig(
+        provider="ollama",
+        base_url="http://localhost:11434/",
+        model="llama3",
+        context_window_tokens=16384,
+        ollama_num_ctx=16384,
+    )
+    client = OllamaClient(config)
+    with patch.object(client, "_make_request") as request:
+        request.return_value.json.return_value = {"response": "message"}
+        client.generate("prompt")
+
+    url, payload, _headers = request.call_args.args
+    assert url == "http://localhost:11434/api/generate"
+    assert payload["options"]["num_ctx"] == 16384

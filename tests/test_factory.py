@@ -72,12 +72,10 @@ class TestLLMClientFactory:
 
     def test_factory_unsupported_provider(self):
         """Test factory with unsupported provider."""
-        config = LLMConfig(
+        config = LLMConfig.model_construct(
             provider="unknown",
             base_url="http://test",
             model="test-model",
         )
-        # Need to bypass validation
-        config.provider = "unknown"  # Set after creation
         with pytest.raises(NotImplementedError, match="Provider unknown is not supported"):
             llm_client_factory(config)

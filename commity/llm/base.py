@@ -10,6 +10,7 @@ from commity.sensitive_data import (
     SensitiveDataMatch,
     find_sensitive_data,
     find_sensitive_data_matches,
+    redact_sensitive_text,
 )
 
 if TYPE_CHECKING:
@@ -56,16 +57,17 @@ class BaseLLMClient(ABC):
         if isinstance(e, LLMGenerationError):
             raise e
 
-        error_message = str(e)
+        secrets = [self.config.api_key, self.config.proxy]
+        error_message = redact_sensitive_text(str(e), secrets)
         status_code = None
         details = None
 
         if response is not None:
             status_code = response.status_code
-            details = response.text
+            details = redact_sensitive_text(response.text, secrets)
             error_message = f"LLM API error: {status_code} - {details}"
 
-        raise LLMGenerationError(error_message, status_code, details)
+        raise LLMGenerationError(error_message, status_code, details) from e
 
     def _make_request(self, url: str, payload: dict, headers: dict) -> requests.Response:
         """通用的请求方法，处理所有客户端的共同逻辑。"""

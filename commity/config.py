@@ -41,11 +41,20 @@ def infer_context_window_tokens(model: str) -> int:
 def _parse_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError("expected a boolean value")
 
 
 def _parse_tools(value: Any) -> list[str] | None:
-    if value is None or isinstance(value, list):
+    if value is None:
+        return None
+    if isinstance(value, list):
+        if not all(isinstance(name, str) for name in value):
+            raise ValueError("allowed_tools must contain only strings")
         return value
     return [name.strip() for name in str(value).split(",") if name.strip()]
 
@@ -59,10 +68,15 @@ def load_config_from_file() -> dict[str, Any]:
     if config_path:
         with open(config_path) as f:
             try:
-                return cast("dict[str, Any]", jsonc.load(f))
-            except json.JSONDecodeError:
-                print(f"Warning: Could not decode JSON from {config_path}")
-                return {}
+                config = jsonc.load(f)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid JSON/JSONC configuration in {config_path} "
+                    f"at line {error.lineno}, column {error.colno}"
+                ) from error
+            if not isinstance(config, dict):
+                raise ValueError(f"Configuration root in {config_path} must be an object")
+            return cast("dict[str, Any]", config)
     return {}
 
 
@@ -93,6 +107,47 @@ class LLMConfig(BaseModel):
         default=None,
         description="Repository tools available to the model; null enables all tools",
     )
+    ollama_num_ctx: int | None = Field(
+        default=None,
+        gt=0,
+        description="Optional Ollama runtime context length passed as num_ctx",
+    )
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, value: str) -> str:
+        provider = value.strip().lower()
+        if provider not in LLM_CLIENTS:
+            raise ValueError(
+                f"Unsupported provider '{provider}'. Supported providers: "
+                + ", ".join(sorted(LLM_CLIENTS))
+            )
+        return provider
+
+    @field_validator("base_url")
+    @classmethod
+    def normalize_base_url(cls, value: str) -> str:
+        base_url = value.strip().rstrip("/")
+        parsed = urlparse(base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("base_url must be an absolute HTTP or HTTPS URL")
+        return base_url
+
+    @field_validator("model")
+    @classmethod
+    def normalize_model(cls, value: str) -> str:
+        model = value.strip()
+        if not model:
+            raise ValueError("model must not be empty")
+        return model
+
+    @field_validator("api_key")
+    @classmethod
+    def normalize_api_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        api_key = value.strip()
+        return api_key or None
 
     @field_validator("allowed_tools")
     @classmethod
@@ -109,6 +164,12 @@ class LLMConfig(BaseModel):
         """Validate related model settings."""
         if self.provider in PROVIDERS_REQUIRING_API_KEY and not self.api_key:
             raise ValueError(f"API key must be specified for provider '{self.provider}'")
+        if self.ollama_num_ctx is not None and self.provider != "ollama":
+            raise ValueError("ollama_num_ctx can only be set for the Ollama provider")
+        if self.ollama_num_ctx is not None and self.ollama_num_ctx < self.context_window_tokens:
+            raise ValueError(
+                "ollama_num_ctx must be greater than or equal to context_window_tokens"
+            )
         if self.max_tokens >= self.context_window_tokens:
             raise ValueError("max_tokens must be smaller than context_window_tokens")
         if self.disable_thinking and not supports_disable_thinking(
@@ -147,22 +208,24 @@ def _resolve_config(
     if value is not None and type_cast:
         try:
             return type_cast(value)
-        except (ValueError, TypeError):
-            print(
-                f"Warning: Could not cast config value '{value}' for '{arg_name}' to type {type_cast.__name__}. Using default."
-            )
-            return default
+        except (ValueError, TypeError) as error:
+            raise ValueError(
+                f"Invalid configuration value for '{arg_name}'; expected {type_cast.__name__}"
+            ) from error
     return value
 
 
 def get_llm_config(args: Any) -> LLMConfig:
     file_config = load_config_from_file()
 
-    provider = _resolve_config("provider", args, file_config, "gemini")
+    provider = str(_resolve_config("provider", args, file_config, "gemini")).strip().lower()
+    if provider not in LLM_CLIENTS:
+        raise ValueError(
+            f"Unsupported provider '{provider}'. Supported providers: "
+            + ", ".join(sorted(LLM_CLIENTS))
+        )
 
-    client_class: type[BaseLLMClient] = cast(
-        "type[BaseLLMClient]", LLM_CLIENTS.get(provider, LLM_CLIENTS["gemini"])
-    )
+    client_class: type[BaseLLMClient] = cast("type[BaseLLMClient]", LLM_CLIENTS[provider])
     default_base_url = client_class.default_base_url
     default_model = client_class.default_model
 
@@ -196,8 +259,9 @@ def get_llm_config(args: Any) -> LLMConfig:
     allowed_tools = _resolve_config(
         "allowed_tools", args, file_config, default=None, type_cast=_parse_tools
     )
+    ollama_num_ctx = _resolve_config("ollama_num_ctx", args, file_config, None, int)
 
-    # Pydantic will automatically validate all fields when creating the instance
+    # Pydantic validates the complete provider configuration before any request is sent.
     config = LLMConfig(
         provider=provider,
         base_url=base_url,
@@ -213,6 +277,7 @@ def get_llm_config(args: Any) -> LLMConfig:
         disable_thinking=disable_thinking,
         allow_tools=allow_tools,
         allowed_tools=allowed_tools,
+        ollama_num_ctx=ollama_num_ctx,
     )
 
     return config

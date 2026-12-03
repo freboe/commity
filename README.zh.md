@@ -42,8 +42,14 @@ uv tool install commity
 可以读取暂存变更、提交历史和 tracked 文件。未配置 `ALLOWED_TOOLS` 时允许使用全部
 内置只读工具。有效名称为 `get_staged_summary`、`get_staged_diff`、
 `list_recent_commits`、`get_commit` 和 `read_file`。
+`read_file` 从暂存区按行读取指定范围，其他已跟踪文件使用 `HEAD` 版本。
+工具会跳过工作区中未暂存的内容，并拦截凭据目录和敏感文件路径。
 
 生成时以暂存区 diff 为依据，对照删除和新增代码识别行为变化，并用测试断言辅助判断边界条件；不会把未变化的上下文当作新增功能，也不会声称测试已通过。小 diff 保持完整；超出上下文预算时，优先保留源代码、删除/新增对照、函数上下文和分散的 hunk 样本，并标明省略内容。压缩后的内容仅代表部分证据。若目的无法从 diff 看出，可在重新生成时补充说明，或启用仓库工具辅助检查。
+
+提交前会核对生成时的仓库根目录、分支、`HEAD` 和暂存区 Tree。Git Hook 在临时 Index 上运行；
+如果 Hook 改变了最终提交内容或提交信息，Commity 会在可安全回滚时撤销该提交，并保留原始暂存区。
+生成、提交或推送失败时，Commity 返回非零退出码。推送失败会保留本地提交，可用 `git push` 重试。
 
 | Provider | Aliases | Default model | Default base URL |
 | --- | --- | --- | --- |
@@ -80,7 +86,14 @@ commity --provider openai --model gpt-3.5-turbo --api_key <your-api-key>
 
 ```Bash
 commity --provider ollama --model llama2 --base_url http://localhost:11434
+
+# 可选：设置 Ollama 实际运行时的上下文窗口
+commity --provider ollama --model llama3 --context_window_tokens 16384 --ollama-num-ctx 16384
 ```
+
+`--context_window_tokens` 控制 Commity 自身的输入预算；`--ollama-num-ctx`、环境变量
+`COMMITY_OLLAMA_NUM_CTX` 或配置文件中的 `OLLAMA_NUM_CTX` 单独设置 Ollama 的运行时 `num_ctx`。
+该参数默认不设置，避免意外增加本地模型的内存占用。
 
 #### Gemini
 
@@ -303,7 +316,7 @@ commity --provider nvidia --model nvidia/llama-3.1-70b-instruct --api_key <your-
 # 使用 NVIDIA 并包含 emoji
 commity --provider nvidia --model nvidia/llama-3.1-nemotron-70b-instruct --api_key <your-nvidia-api-key> --emoji
 
-# 跳过交互确认并直接提交
+# 跳过提交动作确认（Commity 仍会询问是否推送）
 commity --confirm n
 
 # 无需交互地生成、提交并推送
@@ -315,7 +328,7 @@ python -m commity --language zh --emoji
 ```
 
 交互模式下可以选择：`c` 提交、`e` 使用 Git 编辑器修改消息、`r`
-携带可选补充要求重新生成、`n` 取消。Commity 只使用暂存区 diff
-和暂存文件元数据生成提交信息。
+携带可选补充要求重新生成、`n` 取消。提交信息以暂存区 diff 为依据；
+启用仓库工具时，文件读取仅使用 Index 或 `HEAD`，不会读取未暂存的工作区内容。
 当代码、构建、CI 和文档变更可能相互独立时，Commity 会在生成一条
 合并消息前提示用户考虑拆分 commit。

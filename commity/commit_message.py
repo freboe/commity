@@ -83,30 +83,46 @@ def _parse_json(raw: str) -> dict[str, Any] | None:
 
 
 def _render_json_message(data: dict[str, Any], emoji: bool) -> str:
-    type_ = str(data.get("type", "")).strip().lower()
-    scope = str(data.get("scope") or "").strip()
-    subject = str(data.get("subject", "")).strip().rstrip(".")
-    breaking = bool(data.get("breaking", False))
+    allowed_fields = {"type", "scope", "subject", "body", "breaking"}
+    unknown_fields = set(data) - allowed_fields
+    if unknown_fields:
+        raise CommitMessageError("unsupported JSON fields: " + ", ".join(sorted(unknown_fields)))
+
+    raw_type = data.get("type")
+    raw_scope = data.get("scope", "")
+    raw_subject = data.get("subject")
+    raw_body = data.get("body", [])
+    breaking = data.get("breaking", False)
+
+    if not isinstance(raw_type, str):
+        raise CommitMessageError("type must be a string")
+    if not isinstance(raw_scope, str):
+        raise CommitMessageError("scope must be a string")
+    if not isinstance(raw_subject, str):
+        raise CommitMessageError("subject must be a string")
+    if not isinstance(breaking, bool):
+        raise CommitMessageError("breaking must be a boolean")
+    if not isinstance(raw_body, list) or not all(isinstance(item, str) for item in raw_body):
+        raise CommitMessageError("body must be an array of strings")
+
+    type_ = raw_type.strip().lower()
+    scope = raw_scope.strip()
+    subject = raw_subject.strip().rstrip(".")
 
     if type_ not in ALLOWED_TYPES:
         raise CommitMessageError(f"unsupported commit type: {type_ or '<empty>'}")
     if scope and not re.fullmatch(r"[\w\-./]+", scope):
         raise CommitMessageError("scope contains unsupported characters")
-    if not subject or "\n" in subject:
+    if not subject or "\n" in subject or "\r" in subject:
         raise CommitMessageError("subject must be one non-empty line")
 
     prefix = type_ + (f"({scope})" if scope else "") + ("!" if breaking else "")
     description = f"{TYPE_EMOJIS[type_]} {subject}" if emoji else subject
     lines = [f"{prefix}: {description}"]
 
-    body = data.get("body") or []
-    if isinstance(body, str):
-        body = [body]
-    if not isinstance(body, list):
-        raise CommitMessageError("body must be a string or list of strings")
     body_lines = []
-    for paragraph in body:
-        text = str(paragraph).strip()
+    for paragraph in raw_body:
+        text = paragraph.strip()
         if text:
             body_lines.extend(textwrap.wrap(text, width=72))
     if body_lines:

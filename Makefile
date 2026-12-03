@@ -23,7 +23,7 @@ check: ## 检查代码格式和质量
 	uv run ruff check . && uv run ruff format --check .
 
 typecheck: ## 类型检查
-	uv run mypy .
+	uv run mypy commity
 
 test: ## 运行测试
 	uv run python -m pytest

@@ -147,3 +147,43 @@ class TestBaseLLMClient:
         )
 
         assert OllamaClient(config).max_attempts == 5
+
+
+def test_handle_llm_error_redacts_configured_api_key_and_proxy_credentials():
+    api_key = "provider-secret-key-123456789"
+    proxy = "http://proxy-user:proxy-password@proxy.example:8080"
+    config = LLMConfig(
+        provider="gemini",
+        base_url="https://generativelanguage.googleapis.com",
+        model="gemini-2.5-flash",
+        api_key=api_key,
+        proxy=proxy,
+    )
+    client = __import__("commity.llm", fromlist=["GeminiClient"]).GeminiClient(config)
+
+    with pytest.raises(LLMGenerationError) as exc_info:
+        client._handle_llm_error(  # noqa: SLF001
+            ValueError(f"connection failed for ?key={api_key} via {proxy}")
+        )
+
+    assert api_key not in str(exc_info.value)
+    assert "proxy-password" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_handle_llm_error_redacts_credentials_in_provider_response():
+    api_key = "provider-secret-key-123456789"
+    config = LLMConfig(
+        provider="gemini",
+        base_url="https://generativelanguage.googleapis.com",
+        model="gemini-2.5-flash",
+        api_key=api_key,
+    )
+    client = __import__("commity.llm", fromlist=["GeminiClient"]).GeminiClient(config)
+    response = Mock(status_code=401, text=f"invalid key={api_key}")
+
+    with pytest.raises(LLMGenerationError) as exc_info:
+        client._handle_llm_error(ValueError("unauthorized"), response)  # noqa: SLF001
+
+    assert api_key not in str(exc_info.value)
+    assert api_key not in (exc_info.value.details or "")

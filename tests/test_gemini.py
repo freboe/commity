@@ -33,6 +33,9 @@ class TestGeminiClient:
 
         result = client.generate("test prompt")
         assert result == "test commit message"
+        request_url, _payload, headers = mock_make_request.call_args.args
+        assert "test-key" not in request_url
+        assert headers["x-goog-api-key"] == "test-key"
 
     @patch("commity.llm.gemini.GeminiClient._make_request")
     def test_generate_with_multiple_parts(self, mock_make_request):

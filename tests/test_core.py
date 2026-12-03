@@ -3,7 +3,7 @@
 import subprocess
 from unittest.mock import Mock, call, patch
 
-from commity.core import generate_prompt, get_git_diff, get_repository_context
+from commity.core import GitOperationError, generate_prompt, get_git_diff, get_repository_context
 
 
 class TestGetGitDiff:
@@ -39,29 +39,28 @@ class TestGetGitDiff:
         assert result == ""
 
     @patch("commity.core.subprocess.run")
-    def test_get_git_diff_error(self, mock_run, capsys):
-        """Test git diff with error."""
+    def test_get_git_diff_error(self, mock_run):
+        """Git command failures must not masquerade as an empty staging area."""
         mock_run.side_effect = subprocess.CalledProcessError(
             returncode=128,
             cmd=["git", "diff", "--staged"],
             stderr="fatal: not a git repository",
         )
 
-        result = get_git_diff()
-        assert result == ""
-        captured = capsys.readouterr()
-        assert "[Git Error]" in captured.out
+        import pytest
+
+        with pytest.raises(GitOperationError, match="not a git repository"):
+            get_git_diff()
 
     @patch("commity.core.subprocess.run")
-    def test_get_git_diff_unexpected_error(self, mock_run, capsys):
-        """Test git diff with unexpected error."""
-        mock_run.side_effect = Exception("Unexpected error")
+    def test_get_git_diff_unexpected_error(self, mock_run):
+        """Unexpected programming errors must remain visible to the caller."""
+        mock_run.side_effect = RuntimeError("Unexpected error")
 
-        result = get_git_diff()
-        assert result == ""
-        captured = capsys.readouterr()
-        assert "[Git Error]" in captured.out
-        assert "unexpected error" in captured.out
+        import pytest
+
+        with pytest.raises(RuntimeError, match="Unexpected error"):
+            get_git_diff()
 
 
 class TestGeneratePrompt:
@@ -205,7 +204,10 @@ class TestRepositoryContext:
         ]
 
     @patch("commity.core._run_git")
-    def test_returns_empty_context_when_git_fails(self, mock_git):
+    def test_propagates_context_error_when_git_fails(self, mock_git):
+        import pytest
+
         mock_git.side_effect = subprocess.CalledProcessError(128, ["git"])
 
-        assert get_repository_context() == ""
+        with pytest.raises(subprocess.CalledProcessError):
+            get_repository_context()

@@ -10,7 +10,10 @@ class GeminiClient(BaseLLMClient):
     default_model = "gemini-2.5-flash"
 
     def generate(self, prompt: str) -> str | None:
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": str(self.config.api_key),
+        }
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -19,8 +22,7 @@ class GeminiClient(BaseLLMClient):
             },
         }
         url = (
-            f"{self.config.base_url}/v1beta/models/"
-            f"{self.config.model}:generateContent?key={self.config.api_key}"
+            f"{self.config.base_url.rstrip('/')}/v1beta/models/{self.config.model}:generateContent"
         )
         try:
             response = self._make_request(url, payload, headers)

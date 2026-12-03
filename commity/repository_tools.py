@@ -1,8 +1,11 @@
 """Read-only repository tools exposed to tool-capable models."""
 
 import json
+import os
 import subprocess
 from collections.abc import Callable
+from io import BufferedReader, TextIOWrapper
+from itertools import islice
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -29,10 +32,35 @@ class ReadOnlyRepositoryTools:
         ".env",
         ".git-credentials",
         ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".condarc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "npmrc",
+        "pip.conf",
+        "pip.ini",
+        "settings.xml",
+        "token.json",
+        "auth.json",
+        "credentials",
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
         "id_dsa",
         "id_ed25519",
         "id_rsa",
     }
+    sensitive_directories: ClassVar[set[str]] = {
+        ".aws",
+        ".azure",
+        ".docker",
+        ".gnupg",
+        ".kube",
+        ".ssh",
+    }
+    max_file_bytes = 2 * 1024 * 1024
 
     all_definitions: ClassVar[list[dict[str, Any]]] = [
         {
@@ -107,7 +135,10 @@ class ReadOnlyRepositoryTools:
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a line range from a tracked text file in the repository.",
+                "description": (
+                    "Read a line range from a tracked text file using the staged index version, "
+                    "or HEAD when the file is not staged. Never reads unstaged working-tree content."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -190,6 +221,15 @@ class ReadOnlyRepositoryTools:
         )
         return result.stdout.strip()
 
+    def _git_bytes(self, args: list[str]) -> bytes:
+        result = subprocess.run(
+            ["git", "-C", str(getattr(self, "root", Path.cwd())), "--no-pager", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        return result.stdout
+
     def _get_staged_summary(self, arguments: dict[str, Any]) -> str:
         self._require_keys(arguments, set())
         names = self._git(["diff", "--staged", "--name-status"])
@@ -208,7 +248,7 @@ class ReadOnlyRepositoryTools:
             f"--unified={context_lines}",
         ]
         if paths:
-            args.extend(["--", *paths])
+            args.extend(["--", *(f":(literal){path}" for path in paths)])
         return self._git(args)
 
     def _list_recent_commits(self, arguments: dict[str, Any]) -> str:
@@ -217,7 +257,7 @@ class ReadOnlyRepositoryTools:
         limit = self._integer(arguments.get("limit", 10), 1, 20, "limit")
         args = ["log", f"-n{limit}", "--format=%H%x09%s%x09%b"]
         if paths:
-            args.extend(["--", *paths])
+            args.extend(["--", *(f":(literal){path}" for path in paths)])
         return self._git(args)
 
     def _get_commit(self, arguments: dict[str, Any]) -> str:
@@ -241,7 +281,7 @@ class ReadOnlyRepositoryTools:
             resolved,
         ]
         if paths:
-            args.extend(["--", *paths])
+            args.extend(["--", *(f":(literal){path}" for path in paths)])
         return self._git(args)
 
     def _read_file(self, arguments: dict[str, Any]) -> str:
@@ -250,33 +290,114 @@ class ReadOnlyRepositoryTools:
         if not isinstance(raw_path, str):
             raise RepositoryToolError("path must be a string")
         relative = self._paths([raw_path])[0]
-        self._git(["ls-files", "--error-unmatch", "--", relative])
         path = (self.root / relative).resolve()
-        if not path.is_relative_to(self.root) or not path.is_file():
-            raise RepositoryToolError("path must resolve to a regular repository file")
+        if not path.is_relative_to(self.root):
+            raise RepositoryToolError("path must resolve inside the repository")
         self._reject_sensitive(path)
-        if b"\0" in path.read_bytes()[:8192]:
-            raise RepositoryToolError("binary files cannot be read")
 
         offset = self._integer(arguments.get("offset", 1), 1, 1_000_000_000, "offset")
         limit = self._integer(arguments.get("limit", 200), 1, 400, "limit")
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        selected = lines[offset - 1 : offset - 1 + limit]
-        return "\n".join(f"{number}: {line}" for number, line in enumerate(selected, offset))
+
+        path_bytes = os.fsencode(relative)
+        entries = self._git_bytes(["ls-files", "--stage", "-z", "--", f":(literal){relative}"])
+        stages: list[int] = []
+        object_id: str | None = None
+        for entry in entries.split(b"\0"):
+            metadata, _, entry_path = entry.partition(b"\t")
+            if entry_path != path_bytes:
+                continue
+            _mode, oid, stage = metadata.decode("ascii").split()
+            stages.append(int(stage))
+            if stage == "0":
+                object_id = oid
+
+        if stages:
+            if stages != [0] or object_id is None:
+                raise RepositoryToolError("file has unresolved index conflicts and cannot be read")
+        else:
+            staged_status = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.root),
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--",
+                    f":(literal){relative}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if staged_status.returncode == 1:
+                raise RepositoryToolError("file is staged for deletion and has no index content")
+            if staged_status.returncode != 0:
+                raise RepositoryToolError("unable to inspect the staged file status")
+            try:
+                object_id = self._git(["rev-parse", "--verify", f"HEAD:{relative}"])
+            except subprocess.CalledProcessError as error:
+                raise RepositoryToolError(
+                    "file is not present in the staged index or current HEAD"
+                ) from error
+
+        try:
+            size = int(self._git(["cat-file", "-s", object_id]))
+        except (ValueError, subprocess.CalledProcessError) as error:
+            raise RepositoryToolError("unable to inspect the repository file object") from error
+        if size > self.max_file_bytes:
+            raise RepositoryToolError(
+                f"file exceeds the {self.max_file_bytes // (1024 * 1024)} MiB read limit"
+            )
+
+        selected = self._read_blob_lines(object_id, offset, limit)
+        return "\n".join(f"{number}: {line}" for number, line in enumerate(selected, start=offset))
+
+    def _read_blob_lines(self, object_id: str, offset: int, limit: int) -> list[str]:
+        with subprocess.Popen(
+            ["git", "-C", str(self.root), "--no-pager", "cat-file", "blob", object_id],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            output = process.stdout
+            assert isinstance(output, BufferedReader)  # stdout is a buffered pipe
+            try:
+                if b"\0" in output.peek(8192):
+                    raise RepositoryToolError("binary files cannot be read")
+
+                with TextIOWrapper(output, encoding="utf-8", errors="replace") as stream:
+                    lines = (line for chunk in stream for line in chunk.splitlines())
+                    selected = list(islice(lines, offset - 1, offset - 1 + limit))
+                    if len(selected) < limit and process.wait() != 0:
+                        raise RepositoryToolError("unable to read the repository file object")
+                    if any("\0" in line for line in selected):
+                        raise RepositoryToolError("binary files cannot be read")
+                    return selected
+            finally:
+                if process.poll() is None:
+                    process.terminate()
 
     def _paths(self, values: Any, staged_only: bool = False) -> list[str]:
         if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
             raise RepositoryToolError("paths must be an array of strings")
         paths = []
         for value in values:
-            if not value or value.startswith("-") or Path(value).is_absolute():
+            if not value or "\0" in value or value.startswith("-") or Path(value).is_absolute():
                 raise RepositoryToolError("paths must be non-option repository-relative paths")
-            resolved = (self.root / value).resolve()
+            candidate = self.root / value
+            self._reject_sensitive(candidate)
+            resolved = candidate.resolve()
             if not resolved.is_relative_to(self.root):
                 raise RepositoryToolError("path escapes the repository")
-            relative = resolved.relative_to(self.root).as_posix()
             self._reject_sensitive(resolved)
-            paths.append(relative)
+
+            # Keep the Git path lexical: resolving a symlink here would read its target
+            # instead of the symlink blob recorded in the Index/commit tree.
+            normalized = Path(os.path.normpath(value))
+            if normalized.is_absolute() or ".." in normalized.parts:
+                raise RepositoryToolError("path escapes the repository")
+            paths.append(normalized.as_posix())
+
         if staged_only and paths:
             staged = set(self._git(["diff", "--staged", "--name-only"]).splitlines())
             if any(path not in staged for path in paths):
@@ -285,13 +406,30 @@ class ReadOnlyRepositoryTools:
 
     def _reject_sensitive(self, path: Path) -> None:
         relative = path.relative_to(self.root)
-        if ".git" in relative.parts:
+        parts = tuple(part.lower() for part in relative.parts)
+        if ".git" in parts:
             raise RepositoryToolError(".git contents cannot be read")
+        if any(part in self.sensitive_directories for part in parts):
+            raise RepositoryToolError("files inside credential directories cannot be read")
+        if ".config" in parts and ({"gcloud", "gh"} & set(parts)):
+            raise RepositoryToolError("CLI credential files cannot be read")
+
         name = path.name.lower()
         if (
             name in self.sensitive_names
-            or name.startswith(".env.")
-            or name.endswith((".key", ".pem", ".p12", ".pfx"))
+            or name.startswith((".env.", "service-account", "secrets."))
+            or name.endswith(
+                (
+                    ".key",
+                    ".pem",
+                    ".p12",
+                    ".pfx",
+                    ".keystore",
+                    ".jks",
+                    ".tfstate",
+                    ".tfstate.backup",
+                )
+            )
         ):
             raise RepositoryToolError("sensitive files cannot be read")
 

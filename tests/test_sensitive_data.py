@@ -8,6 +8,7 @@ from commity.sensitive_data import (
     SensitiveDataMatch,
     find_sensitive_data,
     find_sensitive_data_matches,
+    redact_sensitive_text,
 )
 
 
@@ -83,3 +84,39 @@ def test_allows_only_one_explicitly_confirmed_sensitive_request(mock_post):
         client._make_request("http://localhost:11434/api/generate", payload, {})  # noqa: SLF001
 
     mock_post.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("//registry.npmjs.org/:_authToken=npm_012345678901234567890123456789012345", "npm token"),
+        ('{"api_key": "custom-provider-secret-123456789"}', "credential assignment"),
+        ('{"client_secret": "oauth-client-secret-value-123456"}', "credential assignment"),
+        ("STRIPE_SECRET_KEY=sk_live_1234567890abcdefghijkl", "Stripe secret key"),
+        ("GITLAB_TOKEN=glpat-123456789012345678901234567890", "GitLab token"),
+        ("HF_TOKEN=hf_123456789012345678901234567890", "Hugging Face token"),
+        ("DATABASE_URL=postgres://user:password@db.example:5432/app", "URL credentials"),
+    ],
+)
+def test_detects_json_npm_and_provider_credentials(content, expected):
+    assert expected in find_sensitive_data(content)
+
+
+def test_redacts_api_keys_from_urls_proxy_credentials_and_json():
+    api_key = "gemini-secret-key-123456789"
+    error = (
+        f"request failed https://example.test/generate?key={api_key}; "
+        "proxy http://user:password@proxy.test; "
+        '{"api_key": "custom-provider-secret-123456789"}'
+    )
+
+    redacted = redact_sensitive_text(error, [api_key, "http://user:password@proxy.test"])
+
+    assert api_key not in redacted
+    assert "user:password" not in redacted
+    assert "custom-provider-secret-123456789" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_detects_short_but_non_placeholder_credential_assignments():
+    assert "credential assignment" in find_sensitive_data("API_KEY=abcdef")

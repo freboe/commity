@@ -27,7 +27,7 @@ def _is_cjk_char(char: str) -> bool:
     )
 
 
-def _estimate_tokens(text: str, provider: str = "openai") -> int:
+def _estimate_tokens(text: str, provider: str = "openai", model_name: str = "") -> int:
     """Estimate token count for different providers using character-based heuristics.
 
     This provides a balance between accuracy and performance:
@@ -39,6 +39,7 @@ def _estimate_tokens(text: str, provider: str = "openai") -> int:
     ----
         text: The text to estimate tokens for
         provider: The LLM provider (openai, gemini, ollama, openrouter)
+        model_name: The model name used for model-family-specific estimates
 
     Returns:
     -------
@@ -76,7 +77,7 @@ def _estimate_tokens(text: str, provider: str = "openai") -> int:
 
     if provider == "ollama":
         # Ollama uses various models, use conservative estimation
-        model_name_lower = provider.lower()
+        model_name_lower = model_name.lower()
         if "llama" in model_name_lower or "mistral" in model_name_lower:
             # Similar to GPT tokenization
             return int(text_length / 4.0)
@@ -132,10 +133,10 @@ def count_tokens(text: str, model_name: str, provider: str = "openai") -> int:
             token_count = len(tokenizer.encode(text))
         except Exception:
             # Fallback to estimation if tiktoken fails
-            token_count = _estimate_tokens(text, provider)
+            token_count = _estimate_tokens(text, provider, model_name)
     else:
         # Use estimation for other providers (Gemini, Ollama, etc.)
-        token_count = _estimate_tokens(text, provider)
+        token_count = _estimate_tokens(text, provider, model_name)
 
     # Apply safety margin to avoid edge cases
     return max(int(token_count * SAFETY_MARGIN), 1)

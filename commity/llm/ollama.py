@@ -11,16 +11,19 @@ class OllamaClient(BaseLLMClient):
 
     def generate(self, prompt: str) -> str | None:
         headers = {"Content-Type": "application/json"}
+        options: dict[str, float | int] = {
+            "temperature": self.config.temperature,
+            "num_predict": self.config.max_tokens,
+        }
+        if self.config.ollama_num_ctx is not None:
+            options["num_ctx"] = self.config.ollama_num_ctx
         payload = {
             "model": self.config.model,
             "prompt": prompt,
             "stream": False,
-            "options": {
-                "temperature": self.config.temperature,
-                "num_predict": self.config.max_tokens,
-            },
+            "options": options,
         }
-        url = f"{self.config.base_url}/api/generate"
+        url = f"{self.config.base_url.rstrip('/')}/api/generate"
         try:
             response = self._make_request(url, payload, headers)
             json_response = response.json()

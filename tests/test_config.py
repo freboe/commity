@@ -180,6 +180,57 @@ class TestLLMConfig:
         )
         assert config.api_key == "test-key"
 
+    def test_normalizes_base_url_and_validates_provider(self):
+        config = LLMConfig(
+            provider="OLLAMA",
+            base_url=" http://localhost:11434/// ",
+            model="llama3",
+        )
+        assert config.provider == "ollama"
+        assert config.base_url == "http://localhost:11434"
+
+        with pytest.raises(ValidationError, match="Unsupported provider"):
+            LLMConfig(provider="unknown", base_url="http://localhost", model="test")
+
+        with pytest.raises(ValidationError, match="absolute HTTP or HTTPS"):
+            LLMConfig(provider="ollama", base_url="localhost:11434", model="llama3")
+
+    def test_ollama_runtime_context_is_optional_and_positive(self):
+        config = LLMConfig(
+            provider="ollama",
+            base_url="http://localhost:11434",
+            model="llama3",
+            context_window_tokens=16384,
+            ollama_num_ctx=16384,
+        )
+        assert config.ollama_num_ctx == 16384
+
+        with pytest.raises(ValidationError):
+            LLMConfig(
+                provider="ollama",
+                base_url="http://localhost:11434",
+                model="llama3",
+                ollama_num_ctx=0,
+            )
+
+        with pytest.raises(ValidationError, match="greater than or equal"):
+            LLMConfig(
+                provider="ollama",
+                base_url="http://localhost:11434",
+                model="llama3",
+                context_window_tokens=32768,
+                ollama_num_ctx=16384,
+            )
+
+        with pytest.raises(ValidationError, match="only be set for the Ollama provider"):
+            LLMConfig(
+                provider="openai",
+                base_url="https://api.openai.com/v1",
+                model="gpt-4o",
+                api_key="test-key",
+                ollama_num_ctx=4096,
+            )
+
     def test_api_key_not_required_for_ollama(self):
         """Test that API key is not required for Ollama."""
         config = LLMConfig(
@@ -285,15 +336,15 @@ class TestLoadConfigFromFile:
             config = load_config_from_file()
             assert config == {}
 
-    def test_load_invalid_json(self, temp_config_file, capsys):
-        """Test loading invalid JSON file."""
+    def test_load_invalid_json_fails_with_location(self, temp_config_file):
+        """Invalid configuration must not silently fall back to defaults."""
         temp_config_file.write_text("{ invalid json }")
 
-        with patch("commity.config.os.path.expanduser", return_value=str(temp_config_file)):
-            config = load_config_from_file()
-            assert config == {}
-            captured = capsys.readouterr()
-            assert "Warning: Could not decode JSON" in captured.out
+        with (
+            patch("commity.config.os.path.expanduser", return_value=str(temp_config_file)),
+            pytest.raises(ValueError, match=r"line 1, column 3"),
+        ):
+            load_config_from_file()
 
 
 class TestGetLLMConfig:
@@ -452,3 +503,58 @@ class TestGetLLMConfig:
 )
 def test_infer_context_window_tokens(model, expected):
     assert infer_context_window_tokens(model) == expected
+
+
+def test_get_llm_config_rejects_unknown_provider():
+    class Args:
+        provider = "not-a-provider"
+
+    with (
+        patch("commity.config.load_config_from_file", return_value={}),
+        pytest.raises(ValueError, match="Unsupported provider"),
+    ):
+        get_llm_config(Args())
+
+
+def test_get_llm_config_rejects_invalid_boolean_configuration():
+    class Args:
+        provider = "ollama"
+        debug = None
+        disable_thinking = None
+        allow_tools = None
+        allowed_tools = None
+
+    with (
+        patch("commity.config.load_config_from_file", return_value={"DEBUG": "sometimes"}),
+        patch.dict(os.environ, {}, clear=True),
+        pytest.raises(ValueError, match="Invalid configuration value for 'debug'"),
+    ):
+        get_llm_config(Args())
+
+
+@pytest.mark.parametrize(
+    ("file_config", "environment", "expected"),
+    [
+        (
+            {},
+            {"COMMITY_OLLAMA_NUM_CTX": "16384", "COMMITY_CONTEXT_WINDOW_TOKENS": "16384"},
+            16384,
+        ),
+        (
+            {"OLLAMA_NUM_CTX": 8192, "CONTEXT_WINDOW_TOKENS": 8192},
+            {},
+            8192,
+        ),
+    ],
+)
+def test_get_llm_config_resolves_ollama_runtime_context(file_config, environment, expected):
+    class Args:
+        provider = "ollama"
+
+    with (
+        patch("commity.config.load_config_from_file", return_value=file_config),
+        patch.dict(os.environ, environment, clear=True),
+    ):
+        config = get_llm_config(Args())
+
+    assert config.ollama_num_ctx == expected

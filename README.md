@@ -43,8 +43,22 @@ Model repository tools are disabled by default. Set `ALLOW_TOOLS` to `true` to l
 tool-capable provider inspect staged changes, commit history, and tracked files. If
 `ALLOWED_TOOLS` is omitted, every built-in read-only tool is available. Valid names are
 `get_staged_summary`, `get_staged_diff`, `list_recent_commits`, `get_commit`, and `read_file`.
+`read_file` streams the requested lines from the staged index or `HEAD` for other tracked
+files. It skips unstaged working-tree content and blocks credential paths.
 
-Generation uses the staged diff as evidence, comparing removed and added code and using changed test assertions to clarify edge cases. Unchanged context is not treated as a new feature, and changed tests do not imply a passing test run. Small diffs remain intact. Over-budget diffs prioritize source code, before/after samples, function context, and distributed hunks with explicit omission markers. Compressed content is partial evidence. If intent is unclear from the diff, supply guidance when regenerating or enable repository tools for additional inspection.
+Generation uses the staged diff as evidence, comparing removed and added code and using changed
+test assertions to clarify edge cases. Unchanged context is not treated as a new feature, and
+changed tests do not imply a passing test run. Small diffs remain intact. Over-budget diffs
+prioritize source code, before/after samples, function context, and distributed hunks with
+explicit omission markers. Compressed content is partial evidence. If intent is unclear from
+the diff, supply guidance when regenerating or enable repository tools for additional inspection.
+
+Before committing, Commity verifies the repository root, branch, `HEAD`, and staged tree against
+the snapshot used for generation. Commit hooks run against a temporary Git index. If a hook
+changes the commit tree or message, Commity rolls the commit back when it can do so safely and
+preserves the original index.
+If generation, commit, or push fails, Commity exits with a nonzero status. After a failed
+push, the local commit is retained and can be pushed again with `git push`.
 
 | Provider | Aliases | Default model | Default base URL |
 | --- | --- | --- | --- |
@@ -81,7 +95,15 @@ commity --provider openai --model gpt-3.5-turbo --api_key <your-api-key>
 
 ```Bash
 commity --provider ollama --model llama2 --base_url http://localhost:11434
+
+# Optional: set Ollama's runtime context window (not set automatically)
+commity --provider ollama --model llama3 --context_window_tokens 16384 --ollama-num-ctx 16384
 ```
+
+`--context_window_tokens` controls Commity's input budget. `--ollama-num-ctx`, the
+`COMMITY_OLLAMA_NUM_CTX` environment variable, or `OLLAMA_NUM_CTX` in the configuration file
+separately sets Ollama's runtime `num_ctx`. The runtime setting is optional because larger context windows can increase memory
+use.
 
 #### Gemini
 
@@ -218,7 +240,7 @@ block comments, and trailing commas. If both files exist, `config.jsonc` takes p
    {
      "PROVIDER": "ollama",
      "MODEL": "llama3",
-1     "BASE_URL": "http://localhost:11434",
+     "BASE_URL": "http://localhost:11434",
      "MAX_ATTEMPTS": 3
    }
    ```
@@ -306,7 +328,7 @@ commity --provider nvidia --model nvidia/llama-3.1-70b-instruct --api_key <your-
 # Use NVIDIA with emoji support
 commity --provider nvidia --model nvidia/llama-3.1-nemotron-70b-instruct --api_key <your-nvidia-api-key> --emoji
 
-# Skip interactive confirmation and commit immediately
+# Skip the commit-action confirmation (Commity still asks whether to push)
 commity --confirm n
 
 # Generate, commit, and push without interactive confirmation
@@ -318,7 +340,8 @@ python -m commity --language zh --emoji
 
 In interactive mode, choose `c` to commit, `e` to edit the generated
 message in your Git editor, `r` to regenerate it with optional guidance,
-or `n` to cancel. Commity uses only the staged diff and staged-file metadata
-to generate the message.
+or `n` to cancel. The generated message is based on the staged diff. When
+repository tools are enabled, file reads use the staged Index or `HEAD`, never
+unstaged working-tree content.
 When code, build, CI, and documentation changes appear independently,
 Commity warns before generating one combined message.

@@ -13,6 +13,7 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 authors = [
     { name = "freboe" },
@@ -74,7 +75,7 @@ format = "ruff format ."
 lint = "ruff check ."
 fix = "ruff check --fix ."
 check = "ruff check . && ruff format --check ."
-typecheck = "mypy ."
+typecheck = "mypy commity"
 test = "pytest"
 test-cov = "pytest --cov --cov-report=html --cov-report=term"
 test-verbose = "pytest -v"

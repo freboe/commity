@@ -42,6 +42,7 @@ def prepare_diff(
     config: "LLMConfig",
     repository_context: str = "",
     tool_definitions: list[dict] | None = None,
+    max_diff_tokens: int | None = None,
 ) -> PreparedDiff:
     """Reserve output and tool capacity before compressing staged changes."""
     system_prompt_tokens = count_tokens(base_prompt, config.model, config.provider)
@@ -66,15 +67,17 @@ def prepare_diff(
         config.max_tokens,
         system_prompt_tokens + tool_schema_tokens + tool_result_reserve,
     )
-    original_diff_tokens = count_tokens(original_diff, config.model, config.provider)
+    if max_diff_tokens is not None:
+        if max_diff_tokens < 1:
+            raise ValueError("max_diff_tokens must be greater than zero")
+        diff_token_budget = min(diff_token_budget, max_diff_tokens)
+
     diff = summary_and_tokens_checker(
         original_diff,
         max_output_tokens=diff_token_budget,
         model_name=config.model,
         provider=config.provider,
     )
-    final_diff_tokens = count_tokens(diff, config.model, config.provider)
-
     diagnostics: dict[str, object] = {}
     if config.debug:
         diagnostics = {
@@ -89,8 +92,8 @@ def prepare_diff(
             "tool_schema_tokens": tool_schema_tokens,
             "tool_result_reserve": tool_result_reserve,
             "diff_budget_tokens": diff_token_budget,
-            "original_diff_tokens": original_diff_tokens,
-            "final_diff_tokens": final_diff_tokens,
+            "original_diff_tokens": count_tokens(original_diff, config.model, config.provider),
+            "final_diff_tokens": count_tokens(diff, config.model, config.provider),
             "diff_compressed": diff != original_diff,
         }
 

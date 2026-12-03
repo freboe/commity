@@ -8,6 +8,10 @@ DEFAULT_MAX_SUBJECT_CHARS = 60
 PREFERRED_SUBJECT_CHARS = 50
 
 
+class GitOperationError(RuntimeError):
+    """Raised when a Git operation fails instead of returning valid repository data."""
+
+
 @dataclass(frozen=True)
 class ChangeGroup:
     """A coarse staged-change category used to suggest commit splitting."""
@@ -59,39 +63,38 @@ def _run_git(args: list[str]) -> str:
 
 
 def get_repository_context() -> str:
-    """Collect context derived only from the staged changes."""
-    try:
-        sections = []
+    """Collect context derived only from the staged changes.
 
-        name_status = _run_git(["diff", "--staged", "--name-status"])
-        stat = _run_git(["diff", "--staged", "--stat"])
-        if name_status:
-            sections.append("Staged files:\n" + name_status)
-        if stat:
-            sections.append("Change statistics:\n" + stat)
+    Git failures are intentionally propagated. An unavailable repository context must
+    never be represented as valid empty context.
+    """
+    sections = []
 
-        return "\n\n".join(sections)
-    except (OSError, subprocess.CalledProcessError):
-        return ""
+    name_status = _run_git(["diff", "--staged", "--name-status"])
+    stat = _run_git(["diff", "--staged", "--stat"])
+    if name_status:
+        sections.append("Staged files:\n" + name_status)
+    if stat:
+        sections.append("Change statistics:\n" + stat)
+
+    return "\n\n".join(sections)
 
 
 def get_git_diff() -> str:
+    """Return the staged diff, raising when Git cannot read the index."""
     try:
         result = subprocess.run(
             ["git", "diff", "--staged"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            check=True,  # Add check=True to raise CalledProcessError for non-zero exit codes
+            check=True,
         )
-        return result.stdout.strip()
-    except subprocess.CalledProcessError as e:
-        print(f"[Git Error] Command '{e.cmd}' failed with exit code {e.returncode}.")
-        print(f"Stderr: {e.stderr.strip()}")
-        return ""
-    except Exception as e:
-        print(f"[Git Error] An unexpected error occurred: {e}")
-        return ""
+    except (OSError, subprocess.CalledProcessError) as error:
+        stderr = getattr(error, "stderr", None)
+        details = stderr.strip() if isinstance(stderr, str) and stderr.strip() else str(error)
+        raise GitOperationError(f"Unable to read staged Git diff: {details}") from error
+    return result.stdout.strip()
 
 
 def generate_prompt(
